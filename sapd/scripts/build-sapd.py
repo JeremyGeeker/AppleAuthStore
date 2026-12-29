@@ -192,8 +192,17 @@ def ensure_unicorn_archive(cache_dir: Path, sdk: str) -> tuple[Path, Path]:
 
         cfg_h = build_dir / 'config-host.h'
         cfg_text = cfg_h.read_text(encoding='utf-8')
+        extra_defs = []
         if 'HOST_AARCH64' not in cfg_text:
-            cfg_h.write_text(cfg_text + '\n#define HOST_AARCH64 1\n', encoding='utf-8')
+            extra_defs.append('#define HOST_AARCH64 1')
+        # Unicorn 2.1.1's qemu/configure normally adds CONFIG_INT128 for
+        # arm64 hosts. The iOS CMake cross build does not run that probe, so
+        # AppleClang's built-in __int128_t collides with the fallback typedef
+        # in qemu/include/qemu/int128.h. Force the native __int128 path.
+        if 'CONFIG_INT128' not in cfg_text:
+            extra_defs.append('#define CONFIG_INT128 1')
+        if extra_defs:
+            cfg_h.write_text(cfg_text + '\n' + '\n'.join(extra_defs) + '\n', encoding='utf-8')
 
         jobs = str(os.cpu_count() or 4)
         subprocess.run(['cmake', '--build', str(build_dir), '--parallel', jobs], env=env, check=True)

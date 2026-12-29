@@ -592,7 +592,7 @@ def main() -> int:
         (tdir / "test_main.cpp").write_text(TEST_MAIN_CPP, encoding="utf-8")
 
         objs = []
-        for src in ("aes.c", "aesni.c", "md5.c", "sha1.c", "platform_util.c", "constant_time.c"):
+        for src in ("aes.c", "aesni.c", "aesce.c", "md5.c", "sha1.c", "platform_util.c", "constant_time.c"):
             sp = mbed / "library" / src
             if not sp.exists():
                 continue
