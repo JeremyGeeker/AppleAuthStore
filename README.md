@@ -28,4 +28,30 @@ python3 scripts/build-compat.py --output build/compat --pagesize 16384
 python3 scripts/build-anisetted.py --output build/unixnu-anisetted --pagesize 16384 --sign
 ```
 
+## Store GUID alignment (non-SEP App Store purchases)
+
+On non-SEP devices the post-authentication `MZBuy` retry could return HTTP 500
+(`AMSErrorDomain 301`) because `+[AMSDevice deviceGUID]` /
+`-[SSDevice uniqueDeviceIdentifier]` returned a 40-hex value while kbsync/FairPlay used the
+persistent 12-hex `store_guid`. `compat` now reads `store_guid` and `store_align` from
+`unixnu-anisetted`'s loopback `/health` and returns that 12-hex GUID from:
+
+- `+[AMSDevice deviceGUID]`
+- `+[AMSDevice uniqueDeviceId]`
+- `-[SSDevice uniqueDeviceIdentifier]`
+
+`unixnu-anisetted` reads an optional `/private/var/db/unixnu-auth/store_align.txt`:
+
+| value | behavior |
+|---|---|
+| missing / `guid` (default) | GUID alignment only; keeps the native iOS UA and FairPlay `dt`. Recommended. |
+| `guid,dt` | additionally reports FairPlay device type `dt:1` (experimental). |
+| `guid,dt,ua` | additionally uses the MacAppStore `(dt:1)` UA on `/auth/v1/native/fast` and `buyProduct` (experimental: yields plaintext IPAs for Mac-compatible apps, but iOS-only apps can receive `MZCommerce.OsIncompatible`). |
+| `none` | disable all alignment. |
+| `noacd`, `noacd_guid`, `noacd_dt`, `noacd_ua` | per-`accountsd` opt-outs (comma-separated with the tokens above). |
+
+The mode is cached per process; restart the store/auth daemons or reboot after editing.
+`/health` is loopback-only. Request diagnostics log header-name presence bitmasks only,
+never header values or credentials.
+
 Acknowledgements: based on [nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) (MPL-2.0; see [LICENSE](LICENSE)).
