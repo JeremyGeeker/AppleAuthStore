@@ -16,8 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 APPLE_AUTH_REPO = 'https://github.com/apple-auth/apple-auth.git'
-APPLE_AUTH_TAG = 'v0.1.3'
-APPLE_AUTH_COMMIT = '98c862f7bebc8283a9b87f1578e703f0765dc81d'
+APPLE_AUTH_TAG = 'v0.1.6'
+APPLE_AUTH_COMMIT = 'e8d4002c6eb51944d5aa05b0f45d035205939e0b'
 
 MBEDTLS_URL = 'https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2'
 MBEDTLS_SHA256 = '8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca'
@@ -30,6 +30,7 @@ APPLE_AUTH_CORE_SOURCES = [
     'src/adi/otp.cpp',
     'src/adi/mac.cpp',
     'src/adi/android.cpp',
+    'src/adi/ios.cpp',
     'src/adi/parameters.cpp',
     'src/adi/provisioning.cpp',
     'src/adi/provisioning/mixer.cpp',
@@ -265,7 +266,10 @@ def main() -> None:
 
     src = ani_dir / 'unixnu_anisetted.mm'
     fpdec_src = ani_dir / 'fpdec.c'
-    for p in (src, fpdec_src):
+    enroll_src = ani_dir / 'redwood_fp_enroll.cpp'
+    for p in (src, fpdec_src, enroll_src,
+              ani_dir / 'redwood_fp_enroll.h',
+              ani_dir / 'redwood_fp_enroll_assets.h'):
         if not p.is_file():
             raise SystemExit(f'Missing {p}')
 
@@ -288,6 +292,18 @@ def main() -> None:
         '-c', str(fpdec_src),
         '-o', str(fpdec_obj),
     ], check=True)
+    enroll_obj = out.parent / 'redwood_fp_enroll.o'
+    subprocess.run([
+        'xcrun', 'clang++',
+        '-target', args.target,
+        '-isysroot', sdk,
+        '-std=c++20', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function',
+        f'-I{ani_dir}',
+        f'-I{mbed_inc}',
+        '-c', str(enroll_src),
+        '-o', str(enroll_obj),
+    ], check=True)
     subprocess.run([
         'xcrun', 'clang++',
         '-target', args.target,
@@ -298,12 +314,13 @@ def main() -> None:
         f'-I{ani_dir}',
         f'-I{aa_inc}',
         f'-I{mbed_inc}',
-        str(src), str(fpdec_obj), str(aa_lib), str(mbed_lib),
+        str(src), str(fpdec_obj), str(enroll_obj), str(aa_lib), str(mbed_lib),
         '-framework', 'Foundation',
         '-framework', 'Security',
         '-o', str(out),
     ], check=True)
     fpdec_obj.unlink(missing_ok=True)
+    enroll_obj.unlink(missing_ok=True)
     out.chmod(0o755)
 
     if args.sign:

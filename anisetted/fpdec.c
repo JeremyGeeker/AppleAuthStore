@@ -4208,32 +4208,51 @@ parse_manifest_plist_targets(const char *root_real, target_list_t *tl)
 	return RW_FPDEC_OK;
 }
 
+static bool
+is_fpdec_container_subdir(const char *name)
+{
+	if (strcmp(name, "Frameworks") == 0 ||
+	    strcmp(name, "PlugIns") == 0 ||
+	    strcmp(name, "Extensions") == 0 ||
+	    strcmp(name, "AppClips") == 0 ||
+	    strcmp(name, "XPCServices") == 0 ||
+	    strcmp(name, "Watch") == 0 ||
+	    strcmp(name, "SharedFrameworks") == 0 ||
+	    strcmp(name, "PrivateFrameworks") == 0 ||
+	    strcmp(name, "Versions") == 0) {
+		return true;
+	}
+	return ends_with(name, ".framework") ||
+	    ends_with(name, ".appex") ||
+	    ends_with(name, ".app") ||
+	    ends_with(name, ".xpc") ||
+	    ends_with(name, ".extension");
+}
+
 static rw_fpdec_err_t
 walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned depth, target_list_t *tl)
 {
-	if (depth > 10u) return RW_FPDEC_OK;
-	struct stat dst;
-	if (lstat(cur_dir, &dst) != 0 || S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) {
-		return RW_FPDEC_OK;
-	}
-	char cur_real[PATH_MAX];
-	if (realpath(cur_dir, cur_real) == NULL || !path_within_root(root_real, cur_real)) {
-		return RW_FPDEC_ERR_UNSAFE_PATH;
-	}
-	DIR *d = opendir_nofollow_cloexec(cur_real);
+	if (depth > 8u) return RW_FPDEC_OK;
+	DIR *d = opendir_nofollow_cloexec(cur_dir);
 	if (d == NULL) return RW_FPDEC_OK;
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-		if (strcmp(de->d_name, "__MACOSX") == 0) continue;
+		const char *name = de->d_name;
+		if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+		if (strchr(name, '/') != NULL) continue;
+#if defined(DT_DIR) && defined(DT_UNKNOWN)
+		if (de->d_type != DT_UNKNOWN && de->d_type != DT_DIR) continue;
+#endif
+		const bool is_sc_info = (strcmp(name, "SC_Info") == 0);
+		if (!is_sc_info && !is_fpdec_container_subdir(name)) continue;
+
 		char child[PATH_MAX];
-		int n = snprintf(child, sizeof(child), "%s/%s", cur_real, de->d_name);
+		int n = snprintf(child, sizeof(child), "%s/%s", cur_dir, name);
 		if (n <= 0 || (size_t)n >= sizeof(child)) continue;
 		struct stat cst;
-		if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
-		if (!S_ISDIR(cst.st_mode)) continue;
+		if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode) || !S_ISDIR(cst.st_mode)) continue;
 
-		if (strcmp(de->d_name, "SC_Info") == 0) {
+		if (is_sc_info) {
 			DIR *sd = opendir_nofollow_cloexec(child);
 			if (sd != NULL) {
 				struct dirent *sde;
@@ -4248,7 +4267,7 @@ walk_bundle_dir_recursive(const char *root_real, const char *cur_dir, unsigned d
 					char stem[256];
 					memcpy(stem, sde->d_name, stem_len);
 					stem[stem_len] = '\0';
-					rw_fpdec_err_t rerr = register_bundle_target(root_real, cur_real, stem, tl);
+					rw_fpdec_err_t rerr = register_bundle_target(root_real, cur_dir, stem, tl);
 					if (rerr != RW_FPDEC_OK) {
 						closedir(sd);
 						closedir(d);
@@ -4277,6 +4296,17 @@ discover_bundle_targets(const char *bundle_path, char root_real[PATH_MAX], targe
 		return RW_FPDEC_ERR_UNSAFE_PATH;
 	}
 	if (realpath(bundle_path, root_real) == NULL) return RW_FPDEC_ERR_IO;
+
+	/* Fast-skip non-App-Store bundles (e.g., 52 Apple system apps or unencrypted sideloads)
+	 * that have no top-level SC_Info directory at all. */
+	char top_sc[PATH_MAX];
+	int sn = snprintf(top_sc, sizeof(top_sc), "%s/SC_Info", root_real);
+	if (sn <= 0 || (size_t)sn >= sizeof(top_sc)) return RW_FPDEC_ERR_BOUNDS;
+	struct stat scst;
+	if (lstat(top_sc, &scst) != 0 || S_ISLNK(scst.st_mode) || !S_ISDIR(scst.st_mode)) {
+		return RW_FPDEC_OK;
+	}
+
 	rw_fpdec_err_t err = parse_manifest_plist_targets(root_real, tl);
 	if (err != RW_FPDEC_OK) return err;
 	return walk_bundle_dir_recursive(root_real, root_real, 0u, tl);

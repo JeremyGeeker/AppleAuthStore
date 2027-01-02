@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // SPDX-License-Identifier: MIT
 // Host ASan+UBSan unit tests for anisetted/anisetted_http.h
 // Covers HTTP parsing, Content-Length, DSID, provisioning sessions, backoff,
@@ -203,6 +204,87 @@ int main(void) {
     assert(!fuxi_ani_dns_should_try_public_fallback(1u, false, false));
     assert(fuxi_ani_dns_should_try_public_fallback(0u, false, false));
     assert(fuxi_ani_dns_should_try_public_fallback(1u, false, true));
+
+    // 10. ADIGenerateOTPCode clean-room SHA-1(otp16 || mid60) % 1000000 golden vectors
+    {
+        static const uint8_t mid60[60] = {
+            0xa9,0xc3,0x06,0x15,0x12,0x1f,0xfe,0xb6,0xa0,0x76,0xb9,0xd4,0x09,0x1e,0xdc,0x1c,
+            0x0d,0xff,0xe2,0x10,0xc0,0xcc,0xf8,0x2f,0xa5,0x8c,0xfd,0x0c,0x75,0x1d,0xc3,0x4d,
+            0xed,0x49,0x7f,0x5a,0x35,0x02,0x4e,0xf0,0x77,0xe1,0x13,0x0c,0x14,0x53,0xf9,0x44,
+            0x75,0x55,0x83,0x0b,0x7b,0x01,0x78,0xbf,0x02,0x67,0x6d,0x27
+        };
+        static const struct { uint8_t otp[16]; uint32_t expected; } vecs[4] = {
+            { {0xc3,0x69,0xb8,0x22,0x82,0x71,0xbb,0x28,0x39,0x5a,0x8b,0x7c,0xca,0x72,0xa7,0xad}, 948117u },
+            { {0x38,0x8f,0xcd,0xba,0x7d,0x98,0x49,0xcf,0x5b,0xd5,0x8d,0xe9,0x41,0x80,0x20,0xb6}, 263118u },
+            { {0x10,0x67,0x4f,0x93,0x4e,0x06,0xba,0xe6,0x16,0x1f,0x41,0x14,0xfe,0x95,0xdc,0xa7}, 684822u },
+            { {0x94,0xd0,0xf6,0x56,0x75,0x7f,0x1d,0xc4,0x5e,0x9a,0x0f,0xee,0x60,0x85,0x2c,0xe6}, 857401u },
+        };
+        for (size_t i = 0u; i < 4u; i++) {
+            uint32_t got = 0xffffffffu;
+            assert(fuxi_ani_derive_login_code(vecs[i].otp, mid60, &got) == true);
+            assert(got == vecs[i].expected);
+        }
+        uint32_t dummy = 0u;
+        assert(fuxi_ani_derive_login_code(NULL, mid60, &dummy) == false);
+        assert(fuxi_ani_derive_login_code(vecs[0].otp, NULL, &dummy) == false);
+        assert(fuxi_ani_derive_login_code(vecs[0].otp, mid60, NULL) == false);
+        assert(fuxi_ani_login_code_ttl_sec(0LL) == 30u);
+        assert(fuxi_ani_login_code_ttl_sec(29LL) == 1u);
+        assert(fuxi_ani_login_code_ttl_sec(30LL) == 30u);
+        assert(fuxi_ani_login_code_ttl_sec(-5LL) == 30u);
+    }
+
+    // 11. ADI platform flag parser / serial validation
+    assert(fuxi_ani_parse_platform_flag(NULL, 0u) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("iphone\n", 7u) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("ios", 3u) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("mac\n", 4u) == FUXI_ANI_PLAT_MAC);
+    assert(fuxi_ani_parse_platform_flag("macos", 5u) == FUXI_ANI_PLAT_MAC);
+    assert(fuxi_ani_parse_platform_flag("bogus", 5u) == FUXI_ANI_PLAT_IPHONE);
+    assert(strcmp(fuxi_ani_platform_name(FUXI_ANI_PLAT_IPHONE), "iphone") == 0);
+    assert(strcmp(fuxi_ani_platform_name(FUXI_ANI_PLAT_MAC), "mac") == 0);
+    assert(strstr(fuxi_ani_client_info_for_platform(FUXI_ANI_PLAT_IPHONE), "iPhone") != NULL);
+    assert(strstr(fuxi_ani_client_info_for_platform(FUXI_ANI_PLAT_MAC), "Mac OS X") != NULL);
+    assert(fuxi_ani_serial_is_valid("C2F4H7J9KM", 10u) == true);
+    assert(fuxi_ani_serial_is_valid("AB-12345678", 11u) == true);
+    assert(fuxi_ani_serial_is_valid("SHORT77", 7u) == false);
+    assert(fuxi_ani_serial_is_valid("BAD SERIAL!", 11u) == false);
+    assert(fuxi_ani_serial_is_valid(NULL, 10u) == false);
+
+    /* Dynamic iOS X-MMe-Client-Info formatting and validation */
+    char ci_buf[256];
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == true);
+    assert(strcmp(ci_buf, "<iPhone18,3> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>") == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPad16,6", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == true);
+    assert(strcmp(ci_buf, "<iPad16,6> <iPhone OS;27.0.1;24A446> <com.apple.AuthKit/1 (com.apple.akd/1.0)>") == 0);
+
+    /* Invalid characters, leading/trailing spaces, empty fields fall back cleanly */
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3>", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone;OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", " iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    assert(fuxi_ani_format_ios_client_info("", "iPhone OS", "27.0.1", "24A446",
+                                           ci_buf, sizeof(ci_buf)) == false);
+    assert(strcmp(ci_buf, FUXI_ANI_PROV_CLIENT_INFO_IOS) == 0);
+
+    /* Small buffer returns false and NUL-terminates safely */
+    char tiny[16];
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           tiny, sizeof(tiny)) == false);
+    assert(tiny[sizeof(tiny) - 1u] == '\0');
+    assert(fuxi_ani_format_ios_client_info("iPhone18,3", "iPhone OS", "27.0.1", "24A446",
+                                           NULL, 0u) == false);
 
     puts("PASS: test_anisetted_http");
     return 0;

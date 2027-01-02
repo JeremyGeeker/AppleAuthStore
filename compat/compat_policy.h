@@ -539,6 +539,14 @@ rw_proc_is_icloud_kc_only(const char *proc)
 		"ckdiscretionaryd",
 		"fileproviderd",
 		"identityservicesd",
+		"syncdefaultsd",
+		"icloudmailagent",
+		"mstreamd",
+		"fmflocatord",
+		"findmydeviced",
+		"findmylocated",
+		"maild",
+		"gamed",
 		"Passwords",
 	};
 	if (proc == NULL || proc[0] == '\0') {
@@ -775,6 +783,700 @@ rw_store_should_register_late_hooks_v23(
 	if (is_appstore && appstore_all_done) {
 		return false;
 	}
+	return true;
+}
+
+/*
+ * Zero-VM FairPlay auto-enroll trigger gate (appstored side): only fires for
+ * appstored with loopback anisetted, no armed marker, positive DSID, valid
+ * X-Token length, not latched for this DSID, and at most once per 120 s.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_fp_should_auto_enroll(
+    bool is_appstored,
+    bool loopback,
+    bool armed_marker_exists,
+    uint64_t dsid,
+    bool has_xtoken,
+    uint64_t latched_done_dsid,
+    uint64_t last_attempt_dsid,
+    int64_t now_ms,
+    int64_t last_attempt_ms)
+{
+	if (!is_appstored || !loopback || armed_marker_exists || dsid == 0ULL || !has_xtoken) {
+		return false;
+	}
+	if (latched_done_dsid == dsid) {
+		return false;
+	}
+	if (last_attempt_dsid == dsid && last_attempt_ms > 0LL &&
+	    now_ms >= last_attempt_ms && (now_ms - last_attempt_ms) < 120000LL) {
+		return false;
+	}
+	return true;
+}
+
+/* ============================================================================
+ * Self-2FA push gate + login-code URL/range validation + sign-out policy helpers
+ * ============================================================================ */
+#define RW_AK_PUSH_CMD_LOGIN_CODE 100ULL /* 0x64: AKPushMessageCommandShowLoginCode */
+#define RW_SELF_2FA_DISABLE_PATH  "/private/var/db/unixnu-auth/disable_self_2fa"
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_push_should_suppress_cmd_ex(bool anisette_enabled, bool self_2fa_enabled, uint64_t cmd)
+{
+	return anisette_enabled && !self_2fa_enabled && cmd == RW_AK_PUSH_CMD_LOGIN_CODE;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_push_should_suppress_cmd(bool anisette_enabled, uint64_t cmd)
+{
+	return rw_ak_push_should_suppress_cmd_ex(anisette_enabled, false, cmd);
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_login_code_url_build(const char *base_url, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (base_url == NULL || out == NULL || cap < 32u) return false;
+	if (strncmp(base_url, "http://", 7u) != 0) return false;
+	const char *host = base_url + 7u;
+	bool is_lb = false;
+	if (strncmp(host, "127.0.0.1", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "localhost", 9u) == 0 &&
+	    (host[9] == ':' || host[9] == '/' || host[9] == '\0')) {
+		is_lb = true;
+	} else if (strncmp(host, "[::1]", 5u) == 0 &&
+	    (host[5] == ':' || host[5] == '/' || host[5] == '\0')) {
+		is_lb = true;
+	}
+	if (!is_lb) return false;
+	const char *path_start = strchr(host, '/');
+	size_t prefix_len = path_start != NULL ? (size_t)(path_start - base_url) : strlen(base_url);
+	static const char k_ep[] = "/login_code";
+	const size_t ep_len = sizeof(k_ep) - 1u;
+	if (prefix_len == 0u || prefix_len + ep_len + 1u > cap) return false;
+	memcpy(out, base_url, prefix_len);
+	memcpy(out + prefix_len, k_ep, ep_len + 1u);
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_ak_login_code_validate(int64_t raw_val, uint32_t *out_code)
+{
+	if (out_code != NULL) *out_code = 0u;
+	if (raw_val < 0LL || raw_val > 999999LL) return false;
+	if (out_code != NULL) *out_code = (uint32_t)raw_val;
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_proc_wants_signout_hooks(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	       strcmp(proc, "appleaccountd") == 0;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_acd_should_allow_remove_override(const char *acct_type, const char *err_domain, long err_code)
+{
+	if (acct_type == NULL || err_domain == NULL) {
+		return false;
+	}
+	return strcmp(acct_type, "com.apple.account.AppleAccount") == 0 &&
+	       strcmp(err_domain, "com.apple.accounts") == 0 &&
+	       err_code == 17L;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_sb_prov_should_suppress(bool guard_enabled, int status)
+{
+	return guard_enabled && (status == 0 || status == 1 || status == 2);
+}
+
+/* ============================================================================
+ * CoreDAV / iCloud (.com & .com.cn) Alignment, Loopback HTTP/1.1 & Cold-Boot
+ * -45017 Guard, Short-TTL Anisette Cache, and Background Renewal Storm Guard
+ * ============================================================================ */
+
+static inline RW_COMPAT_UNUSED unsigned char
+rw_pol_ascii_tolower(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_proc_is_dav_daemon(const char *proc)
+{
+	if (proc == NULL || proc[0] == '\0') {
+		return false;
+	}
+	return strcmp(proc, "dataaccessd") == 0 ||
+	       strcmp(proc, "calaccessd") == 0;
+}
+
+/*
+ * Strict HTTPS-only matcher for icloud.com / *.icloud.com / icloud.com.cn /
+ * *.icloud.com.cn. Rejects non-HTTPS, credentials, control/whitespace, double
+ * dots, invalid DNS labels, non-443 ports, fragments, and lookalike suffixes.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_url_is_icloud_host_policy(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	static const char k_https[] = "https://";
+	const size_t slen = sizeof(k_https) - 1u;
+	for (size_t i = 0u; i < slen; i++) {
+		if (url[i] == '\0' ||
+		    rw_pol_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	size_t hlen = 0u;
+	char host[128];
+	while (p[hlen] != '\0' && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
+		unsigned char c = (unsigned char)p[hlen];
+		if (hlen + 1u >= sizeof(host)) {
+			return false;
+		}
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		          (c >= '0' && c <= '9') || c == '.' || c == '-';
+		if (!ok) {
+			return false;
+		}
+		host[hlen++] = (char)rw_pol_ascii_tolower(c);
+	}
+	host[hlen] = '\0';
+	if (hlen < 10u || host[0] == '.' || host[0] == '-' ||
+	    host[hlen - 1u] == '.' || host[hlen - 1u] == '-') {
+		return false;
+	}
+	for (size_t i = 1u; i < hlen; i++) {
+		if (host[i] == '.' && host[i - 1u] == '.') {
+			return false;
+		}
+	}
+	const char *rest = p + hlen;
+	if (rest[0] == ':') {
+		if (strncmp(rest, ":443", 4u) != 0) {
+			return false;
+		}
+		rest += 4;
+	}
+	if (rest[0] != '\0' && rest[0] != '/' && rest[0] != '?') {
+		return false;
+	}
+	for (size_t i = 0u; rest[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)rest[i];
+		if (i >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') {
+			return false;
+		}
+	}
+	if (strcmp(host, "icloud.com") == 0 || strcmp(host, "icloud.com.cn") == 0) {
+		return true;
+	}
+	static const char k_suf[] = ".icloud.com";
+	static const char k_suf_cn[] = ".icloud.com.cn";
+	const size_t suflen = sizeof(k_suf) - 1u;
+	const size_t suflen_cn = sizeof(k_suf_cn) - 1u;
+	return (hlen > suflen && strcmp(host + (hlen - suflen), k_suf) == 0) ||
+	       (hlen > suflen_cn && strcmp(host + (hlen - suflen_cn), k_suf_cn) == 0);
+}
+
+/*
+ * Strict HTTPS-only *.icloud.com / *.icloud.com.cn matcher for CoreDAV daemons
+ * (dataaccessd / calaccessd), where -[CoreDAVTask performCoreDAVTask] rewrites
+ * URLs via CDVURLWithUser: into https://<percent-encoded-user>@pXX-contacts.icloud.com(.cn):443/...
+ * Allows at most one '@' in the authority with password-free RFC 3986 userinfo.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_url_is_icloud_dav_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') {
+		return false;
+	}
+	static const char k_https[] = "https://";
+	const size_t slen = sizeof(k_https) - 1u;
+	for (size_t i = 0u; i < slen; i++) {
+		if (url[i] == '\0' ||
+		    rw_pol_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	const char *at = NULL;
+	size_t auth_len = 0u;
+	while (p[auth_len] != '\0' && p[auth_len] != '/' && p[auth_len] != '?') {
+		unsigned char c = (unsigned char)p[auth_len];
+		if (auth_len >= 384u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') {
+			return false;
+		}
+		if (c == '@') {
+			if (at != NULL) {
+				return false;
+			}
+			at = p + auth_len;
+		}
+		auth_len++;
+	}
+	if (at == NULL) {
+		return rw_url_is_icloud_host_policy(url);
+	}
+	size_t ulen = (size_t)(at - p);
+	if (ulen == 0u || ulen > 256u) {
+		return false;
+	}
+	for (size_t i = 0u; i < ulen; i++) {
+		unsigned char c = (unsigned char)p[i];
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		          (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+		          c == '_' || c == '~' || c == '%' || c == '+' ||
+		          c == '!' || c == '$' || c == '&' || c == '\'' ||
+		          c == '(' || c == ')' || c == '*' || c == ',' ||
+		          c == ';' || c == '=';
+		if (!ok) {
+			return false;
+		}
+	}
+	const char *after = at + 1;
+	size_t after_len = strlen(after);
+	if (after_len == 0u || after_len > 2040u) {
+		return false;
+	}
+	char stripped[2064];
+	memcpy(stripped, k_https, slen);
+	memcpy(stripped + slen, after, after_len + 1u);
+	return rw_url_is_icloud_host_policy(stripped);
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_url_is_icloud_host_for_proc(const char *proc, const char *url)
+{
+	if (rw_proc_is_dav_daemon(proc)) {
+		return rw_url_is_icloud_dav_host(url);
+	}
+	return rw_url_is_icloud_host_policy(url);
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_parse_loopback_url(const char *url, uint16_t *port_out, char *path_out, size_t path_cap)
+{
+	if (port_out != NULL) *port_out = 0u;
+	if (path_out != NULL && path_cap > 0u) path_out[0] = '\0';
+	if (url == NULL || port_out == NULL || path_out == NULL || path_cap < 2u) {
+		return false;
+	}
+	static const char k_http[] = "http://";
+	for (size_t i = 0u; i < 7u; i++) {
+		if (url[i] == '\0' || rw_pol_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_http[i]) {
+			return false;
+		}
+	}
+	const char *p = url + 7;
+	static const char k_ip[] = "127.0.0.1:";
+	static const char k_lh[] = "localhost:";
+	bool matched = false;
+	if (strncmp(p, k_ip, 10u) == 0) {
+		p += 10;
+		matched = true;
+	} else {
+		bool eq = true;
+		for (size_t i = 0u; i < 10u; i++) {
+			if (p[i] == '\0' || rw_pol_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_lh[i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (eq) {
+			p += 10;
+			matched = true;
+		}
+	}
+	if (!matched) {
+		return false;
+	}
+	uint32_t port = 0u;
+	size_t pdig = 0u;
+	while (*p >= '0' && *p <= '9') {
+		if (pdig >= 5u) {
+			return false;
+		}
+		port = port * 10u + (uint32_t)(*p - '0');
+		pdig++;
+		p++;
+	}
+	if (pdig == 0u || port == 0u || port > 65535u) {
+		return false;
+	}
+	if (*p == '\0') {
+		*port_out = (uint16_t)port;
+		path_out[0] = '/';
+		path_out[1] = '\0';
+		return true;
+	}
+	if (*p != '/') {
+		return false;
+	}
+	size_t plen = 0u;
+	while (p[plen] != '\0') {
+		unsigned char c = (unsigned char)p[plen];
+		if (c <= 0x20u || c >= 0x7fu || c == '#' || c == '\\' || plen + 1u >= path_cap) {
+			return false;
+		}
+		path_out[plen] = (char)c;
+		plen++;
+	}
+	path_out[plen] = '\0';
+	*port_out = (uint16_t)port;
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_http1_parse_response(const uint8_t *buf, size_t len, long *status_out,
+    size_t *body_off_out, size_t *body_len_out)
+{
+	if (status_out != NULL) *status_out = 0L;
+	if (body_off_out != NULL) *body_off_out = 0u;
+	if (body_len_out != NULL) *body_len_out = 0u;
+	if (buf == NULL || len < 16u) {
+		return false;
+	}
+	size_t hdr_end = 0u;
+	for (size_t i = 0u; i + 3u < len; i++) {
+		if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
+		    buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+			hdr_end = i + 4u;
+			break;
+		}
+	}
+	if (hdr_end < 16u) {
+		return false;
+	}
+	if (memcmp(buf, "HTTP/1.", 7u) != 0 || (buf[7] != '0' && buf[7] != '1') || buf[8] != ' ') {
+		return false;
+	}
+	size_t i = 9u;
+	while (i < hdr_end && buf[i] == ' ') i++;
+	if (i + 3u > hdr_end) {
+		return false;
+	}
+	long code = 0L;
+	for (size_t k = 0u; k < 3u; k++) {
+		uint8_t c = buf[i + k];
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		code = code * 10L + (long)(c - '0');
+	}
+	if (code < 100L || code > 599L) {
+		return false;
+	}
+	if (i + 3u < hdr_end && buf[i + 3u] != ' ' && buf[i + 3u] != '\r' && buf[i + 3u] != '\n') {
+		return false;
+	}
+
+	bool has_cl = false;
+	size_t cl_val = 0u;
+	size_t pos = 0u;
+	while (pos + 1u < hdr_end && !(buf[pos] == '\r' && buf[pos + 1u] == '\n')) {
+		pos++;
+	}
+	if (pos + 2u > hdr_end) {
+		return false;
+	}
+	pos += 2u;
+	while (pos < hdr_end) {
+		size_t ls = pos;
+		while (pos + 1u < hdr_end && !(buf[pos] == '\r' && buf[pos + 1u] == '\n')) {
+			pos++;
+		}
+		size_t llen = pos - ls;
+		if (pos + 2u <= hdr_end) pos += 2u;
+		else break;
+		if (llen == 0u) break;
+
+		if (llen >= 18u) {
+			static const char k_te[] = "transfer-encoding:";
+			bool is_te = true;
+			for (size_t k = 0u; k < 18u; k++) {
+				if (rw_pol_ascii_tolower(buf[ls + k]) != (unsigned char)k_te[k]) {
+					is_te = false;
+					break;
+				}
+			}
+			if (is_te) {
+				return false;
+			}
+		}
+		if (llen >= 15u) {
+			static const char k_cl[] = "content-length:";
+			bool is_cl = true;
+			for (size_t k = 0u; k < 15u; k++) {
+				if (rw_pol_ascii_tolower(buf[ls + k]) != (unsigned char)k_cl[k]) {
+					is_cl = false;
+					break;
+				}
+			}
+			if (is_cl) {
+				size_t vp = ls + 15u;
+				size_t ve = ls + llen;
+				while (vp < ve && (buf[vp] == ' ' || buf[vp] == '\t')) vp++;
+				while (ve > vp && (buf[ve - 1u] == ' ' || buf[ve - 1u] == '\t')) ve--;
+				if (vp == ve) {
+					return false;
+				}
+				uint64_t val = 0ULL;
+				for (size_t k = vp; k < ve; k++) {
+					if (buf[k] < '0' || buf[k] > '9') {
+						return false;
+					}
+					uint64_t d = (uint64_t)(buf[k] - '0');
+					if (val > (UINT64_MAX - d) / 10ULL) {
+						return false;
+					}
+					val = val * 10ULL + d;
+				}
+				if (val > (uint64_t)(len - hdr_end)) {
+					return false;
+				}
+				if (has_cl && cl_val != (size_t)val) {
+					return false;
+				}
+				has_cl = true;
+				cl_val = (size_t)val;
+			}
+		}
+	}
+	size_t rem = len - hdr_end;
+	size_t blen = has_cl ? cl_val : rem;
+	if (status_out != NULL) *status_out = code;
+	if (body_off_out != NULL) *body_off_out = hdr_end;
+	if (body_len_out != NULL) *body_len_out = blen;
+	return true;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_should_retry_connect_ex(bool is_loopback, long status, int attempt, bool is_main_thread)
+{
+	if (!is_loopback || status != 0L || attempt < 0) {
+		return false;
+	}
+	int max_retries = is_main_thread ? 3 : 25;
+	return attempt < max_retries;
+}
+
+static inline RW_COMPAT_UNUSED void
+rw_anisette_backoff_bounds(bool is_loopback, int64_t *base_ms_out, int64_t *max_ms_out)
+{
+	if (base_ms_out != NULL) *base_ms_out = is_loopback ? 500LL : 2000LL;
+	if (max_ms_out != NULL) *max_ms_out = is_loopback ? 2000LL : 16000LL;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_should_fallback_to_orig(bool anisette_configured)
+{
+	return !anisette_configured;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_fallback_cache_usable(int64_t cached_at_ms, int64_t now_ms, int64_t max_age_ms)
+{
+	return cached_at_ms > 0LL && max_age_ms > 0LL &&
+	       now_ms >= cached_at_ms && (now_ms - cached_at_ms) < max_age_ms;
+}
+
+/*
+ * Success-path Anisette loopback cache validity: stay within ttl_ms (e.g. 10s)
+ * AND within the same 30s OTP time counter bucket so OTPs never cross boundaries.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_success_cache_fresh(
+    int64_t cached_at_ms,
+    int64_t now_ms,
+    int64_t cached_otp_bucket,
+    int64_t cur_otp_bucket,
+    int64_t ttl_ms)
+{
+	if (cached_at_ms <= 0LL || ttl_ms <= 0LL || now_ms < cached_at_ms) {
+		return false;
+	}
+	if (cached_otp_bucket <= 0LL || cached_otp_bucket != cur_otp_bucket) {
+		return false;
+	}
+	return (now_ms - cached_at_ms) < ttl_ms;
+}
+
+#define RW_RENEW_GUARD_MAX_CLIENTS  16u
+#define RW_RENEW_GUARD_WINDOW_MS    120000LL
+#define RW_RENEW_GUARD_CLIENT_BURST 3u
+#define RW_RENEW_GUARD_GLOBAL_BURST 6u
+#define RW_RENEW_GUARD_QUIET_RESET_MS 600000LL
+
+typedef struct {
+	char client[64];
+	int64_t window_start_ms;
+	int64_t last_seen_ms;
+	int64_t cooldown_until_ms;
+	uint32_t window_count;
+	uint32_t throttle_streak;
+	uint32_t throttled_total;
+} rw_renew_guard_slot_t;
+
+typedef struct {
+	rw_renew_guard_slot_t slots[RW_RENEW_GUARD_MAX_CLIENTS];
+	int64_t global_window_start_ms;
+	int64_t global_last_seen_ms;
+	int64_t global_cooldown_until_ms;
+	uint32_t global_window_count;
+	uint32_t global_throttle_streak;
+} rw_renew_guard_t;
+
+static inline RW_COMPAT_UNUSED bool
+rw_renew_guard_is_interactive_client(const char *client_id)
+{
+	if (client_id == NULL || client_id[0] == '\0') {
+		return false;
+	}
+	return strcmp(client_id, "com.apple.Preferences") == 0 ||
+	       strcmp(client_id, "com.apple.purplebuddy") == 0 ||
+	       strcmp(client_id, "com.apple.Setup") == 0;
+}
+
+static inline RW_COMPAT_UNUSED int64_t
+rw_renew_guard_cooldown_ms(uint32_t streak)
+{
+	static const int64_t k_steps[] = { 30000LL, 60000LL, 120000LL, 300000LL, 900000LL };
+	size_t n = sizeof(k_steps) / sizeof(k_steps[0]);
+	if (streak == 0u) {
+		return k_steps[0];
+	}
+	size_t idx = (size_t)(streak - 1u);
+	return (idx < n) ? k_steps[idx] : k_steps[n - 1u];
+}
+
+/*
+ * Background credential-renewal storm guard for ACDAccountStore.
+ * Never throttles user-interactive callers (Preferences, Setup, PurpleBuddy).
+ * For background callers, allows 3 renewals / 120s per client and 6 / 120s
+ * globally, then enforces exponential cooldown 30s -> 60s -> 120s -> 300s -> 900s.
+ * Returns true to allow, false to throttle (with retry_after_ms_out populated).
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_renew_guard_check_and_record(
+    rw_renew_guard_t *g,
+    const char *client_id,
+    int64_t now_ms,
+    int64_t *retry_after_ms_out,
+    uint32_t *streak_out)
+{
+	if (retry_after_ms_out != NULL) *retry_after_ms_out = 0LL;
+	if (streak_out != NULL) *streak_out = 0u;
+	if (g == NULL || now_ms <= 0LL) {
+		return true;
+	}
+	const char *cid = (client_id != NULL && client_id[0] != '\0') ? client_id : "unknown";
+	if (rw_renew_guard_is_interactive_client(cid)) {
+		return true;
+	}
+
+	/* Locate existing slot or evict least-recently-seen / empty slot. */
+	size_t slot_idx = 0u;
+	bool found = false;
+	int64_t oldest_seen = INT64_MAX;
+	for (size_t i = 0u; i < RW_RENEW_GUARD_MAX_CLIENTS; i++) {
+		if (g->slots[i].client[0] != '\0' && strcmp(g->slots[i].client, cid) == 0) {
+			slot_idx = i;
+			found = true;
+			break;
+		}
+		if (g->slots[i].client[0] == '\0') {
+			slot_idx = i;
+			oldest_seen = -1LL;
+		} else if (oldest_seen >= 0LL && g->slots[i].last_seen_ms < oldest_seen) {
+			oldest_seen = g->slots[i].last_seen_ms;
+			slot_idx = i;
+		}
+	}
+	rw_renew_guard_slot_t *s = &g->slots[slot_idx];
+	if (!found) {
+		memset(s, 0, sizeof(*s));
+		size_t clen = strlen(cid);
+		if (clen >= sizeof(s->client)) clen = sizeof(s->client) - 1u;
+		memcpy(s->client, cid, clen);
+		s->client[clen] = '\0';
+	}
+
+	if (s->last_seen_ms > 0LL && (now_ms < s->last_seen_ms || (now_ms - s->last_seen_ms) >= RW_RENEW_GUARD_QUIET_RESET_MS)) {
+		s->window_start_ms = now_ms;
+		s->window_count = 0u;
+		s->cooldown_until_ms = 0LL;
+		s->throttle_streak = 0u;
+	}
+	if (g->global_last_seen_ms > 0LL &&
+	    (now_ms < g->global_last_seen_ms || (now_ms - g->global_last_seen_ms) >= RW_RENEW_GUARD_QUIET_RESET_MS)) {
+		g->global_window_start_ms = now_ms;
+		g->global_window_count = 0u;
+		g->global_cooldown_until_ms = 0LL;
+		g->global_throttle_streak = 0u;
+	}
+	s->last_seen_ms = now_ms;
+	g->global_last_seen_ms = now_ms;
+
+	if (s->cooldown_until_ms > now_ms) {
+		s->throttled_total++;
+		if (retry_after_ms_out != NULL) *retry_after_ms_out = s->cooldown_until_ms - now_ms;
+		if (streak_out != NULL) *streak_out = s->throttle_streak;
+		return false;
+	}
+	if (g->global_cooldown_until_ms > now_ms) {
+		s->throttled_total++;
+		if (retry_after_ms_out != NULL) *retry_after_ms_out = g->global_cooldown_until_ms - now_ms;
+		if (streak_out != NULL) *streak_out = g->global_throttle_streak;
+		return false;
+	}
+
+	if (s->window_start_ms == 0LL || (now_ms - s->window_start_ms) >= RW_RENEW_GUARD_WINDOW_MS) {
+		s->window_start_ms = now_ms;
+		s->window_count = 0u;
+	}
+	if (g->global_window_start_ms == 0LL || (now_ms - g->global_window_start_ms) >= RW_RENEW_GUARD_WINDOW_MS) {
+		g->global_window_start_ms = now_ms;
+		g->global_window_count = 0u;
+	}
+
+	if (s->window_count >= RW_RENEW_GUARD_CLIENT_BURST) {
+		if (s->throttle_streak < 10u) s->throttle_streak++;
+		int64_t cd = rw_renew_guard_cooldown_ms(s->throttle_streak);
+		s->cooldown_until_ms = now_ms + cd;
+		s->window_start_ms = now_ms;
+		s->window_count = 0u;
+		s->throttled_total++;
+		if (retry_after_ms_out != NULL) *retry_after_ms_out = cd;
+		if (streak_out != NULL) *streak_out = s->throttle_streak;
+		return false;
+	}
+	if (g->global_window_count >= RW_RENEW_GUARD_GLOBAL_BURST) {
+		if (g->global_throttle_streak < 10u) g->global_throttle_streak++;
+		int64_t cd = rw_renew_guard_cooldown_ms(g->global_throttle_streak);
+		g->global_cooldown_until_ms = now_ms + cd;
+		g->global_window_start_ms = now_ms;
+		g->global_window_count = 0u;
+		s->throttled_total++;
+		if (retry_after_ms_out != NULL) *retry_after_ms_out = cd;
+		if (streak_out != NULL) *streak_out = g->global_throttle_streak;
+		return false;
+	}
+
+	s->window_count++;
+	g->global_window_count++;
 	return true;
 }
 
